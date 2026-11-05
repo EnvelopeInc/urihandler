@@ -57,6 +57,40 @@ func TestFileHandler_OpenAndClose(t *testing.T) {
 	os.Remove(filePath)
 }
 
+func TestFileHandler_CloseUnblocksReaderOutputSend(t *testing.T) {
+	filePath := randFileName()
+	if err := os.WriteFile(filePath, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(filePath)
+
+	output := make(chan []byte)
+	handler := NewFileHandler(Peer, Reader, output, nil, filePath, false, 0, 0)
+	if err := handler.Open(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // Let the reader block on the unbuffered output.
+
+	closed := make(chan struct{})
+	go func() { _ = handler.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock reader output send")
+	}
+}
+
+func TestFileHandler_CloseDoesNotCloseWriterInputChannel(t *testing.T) {
+	filePath := randFileName()
+	dataChannel := make(chan []byte)
+	handler := NewFileHandler(Peer, Writer, dataChannel, nil, filePath, false, 0, 0).(*FileHandler)
+
+	assert.NoError(t, handler.Open(context.Background()))
+	close(dataChannel) // The caller owns and closes Writer input channels.
+	assert.NoError(t, handler.Close())
+	os.Remove(filePath)
+}
+
 func TestFileHandler_OpenAndCancel(t *testing.T) {
 	filePath := randFileName()
 
@@ -135,6 +169,9 @@ func TestFileHandler_DataFlow(t *testing.T) {
 	err = reader.Open(context.Background())
 	assert.Nil(t, err)
 	defer reader.Close()
+
+	// Let the reader reach EOF before the writer appends data.
+	time.Sleep(20 * time.Millisecond)
 
 	// Write data to the file.
 	testData := []byte("hello, world")

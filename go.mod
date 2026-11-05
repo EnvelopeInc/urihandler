@@ -1,4 +1,4 @@
-module github.com/Channel-3-Eugene/urihandler
+module github.com/EnvelopeInc/urihandler
 
 go 1.22.2
 

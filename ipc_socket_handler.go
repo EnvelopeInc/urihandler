@@ -41,7 +41,12 @@ type SocketHandler struct {
 	dataChannel   chan []byte
 	events        chan error
 	connections   map[net.Conn]struct{}
+	stopContext   func() bool
+	opened        bool
+	closed        bool
 	mu            sync.RWMutex
+	outputMu      sync.RWMutex
+	stop          chan struct{}
 	status        SocketStatus
 }
 
@@ -71,6 +76,7 @@ func NewSocketHandler(
 		readDeadline:  readDeadline,
 		writeDeadline: writeDeadline,
 		connections:   make(map[net.Conn]struct{}),
+		stop:          make(chan struct{}),
 		status: SocketStatus{
 			mode:          mode,
 			role:          role,
@@ -124,6 +130,11 @@ func validateSocketPath(address string) error {
 
 // Open starts the SocketHandler, setting up a Unix socket connection for sending or receiving data.
 func (h *SocketHandler) Open(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.opened {
+		return fmt.Errorf("socket handler is already open or closed")
+	}
 
 	// Validate socket path length
 	if err := validateSocketPath(h.address); err != nil {
@@ -147,9 +158,9 @@ func (h *SocketHandler) Open(ctx context.Context) error {
 		}
 
 		h.listener = ln
-		h.mu.Lock()
+		h.stopContext = context.AfterFunc(ctx, func() { _ = ln.Close() })
 		h.status.address = ln.Addr().String()
-		h.mu.Unlock()
+		h.opened = true
 		go h.acceptConnections(ctx)
 	} else if h.mode == Client {
 		conn, err := net.Dial("unix", h.address)
@@ -158,9 +169,8 @@ func (h *SocketHandler) Open(ctx context.Context) error {
 			return err
 		}
 
-		h.mu.Lock()
 		h.connections[conn] = struct{}{}
-		h.mu.Unlock()
+		h.opened = true
 		go h.manageStream(ctx, conn)
 	}
 	return nil
@@ -173,9 +183,14 @@ func (h *SocketHandler) acceptConnections(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.stop:
+			return
 		default:
 			conn, err := h.listener.Accept()
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				if isRetryableError(err) {
 					time.Sleep(time.Millisecond * 5)
 					continue
@@ -184,6 +199,11 @@ func (h *SocketHandler) acceptConnections(ctx context.Context) {
 				return
 			}
 			h.mu.Lock()
+			if h.closed {
+				h.mu.Unlock()
+				conn.Close()
+				return
+			}
 			h.connections[conn] = struct{}{}
 			h.mu.Unlock()
 
@@ -236,6 +256,8 @@ func (h *SocketHandler) handleWrite(ctx context.Context, conn net.Conn) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.stop:
+			return
 		case message, ok := <-h.dataChannel:
 			if !ok {
 				return // Channel closed
@@ -245,6 +267,8 @@ func (h *SocketHandler) handleWrite(ctx context.Context, conn net.Conn) {
 				// Check if context is done before writing
 				select {
 				case <-ctx.Done():
+					return
+				case <-h.stop:
 					return
 				default:
 				}
@@ -285,6 +309,8 @@ func (h *SocketHandler) handleRead(ctx context.Context, conn net.Conn) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.stop:
+			return
 		default:
 			buffer := bufferPool.Get().([]byte) // Get buffer from pool
 			defer bufferPool.Put(buffer)        // Return buffer to pool when done
@@ -305,7 +331,13 @@ func (h *SocketHandler) handleRead(ctx context.Context, conn net.Conn) {
 				}
 			}
 
-			h.dataChannel <- buffer[:n]
+			h.outputMu.RLock()
+			select {
+			case h.dataChannel <- buffer[:n]:
+			case <-ctx.Done():
+			case <-h.stop:
+			}
+			h.outputMu.RUnlock()
 		}
 
 		time.Sleep(1 * time.Millisecond) // Prevent busy looping if nothing happens
@@ -317,6 +349,16 @@ func (h *SocketHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	close(h.stop)
+	if h.stopContext != nil {
+		h.stopContext()
+		h.stopContext = nil
+	}
+
 	if h.listener != nil {
 		h.listener.Close()
 	}
@@ -326,7 +368,11 @@ func (h *SocketHandler) Close() error {
 	}
 	h.connections = nil
 
-	close(h.dataChannel)
+	if h.role == Reader && h.dataChannel != nil {
+		h.outputMu.Lock()
+		close(h.dataChannel)
+		h.outputMu.Unlock()
+	}
 
 	if h.mode == Server {
 		err := syscall.Unlink(h.address)

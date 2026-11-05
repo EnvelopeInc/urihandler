@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -98,6 +99,60 @@ func TestSocketHandler_OpenAndCancel(t *testing.T) {
 		time.Sleep(1 * time.Millisecond)
 	}
 	assert.True(t, os.IsNotExist(err), "Socket file should not exist after context cancellation")
+	handler.(*SocketHandler).mu.RLock()
+	assert.Nil(t, handler.(*SocketHandler).stopContext, "Close should release the context callback")
+	handler.(*SocketHandler).mu.RUnlock()
+}
+
+func TestSocketHandler_CloseUnblocksReaderOutputSend(t *testing.T) {
+	output := make(chan []byte)
+	handler := NewSocketHandler(Client, Reader, output, nil, "", 0, 0).(*SocketHandler)
+	reader, peer := net.Pipe()
+	defer peer.Close()
+	handler.connections[reader] = struct{}{}
+	go handler.handleRead(context.Background(), reader)
+
+	writeDone := make(chan struct{})
+	go func() { _, _ = peer.Write([]byte("data")); close(writeDone) }()
+	time.Sleep(20 * time.Millisecond) // Let handleRead block on the unbuffered output.
+
+	closed := make(chan struct{})
+	go func() { _ = handler.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock reader output send")
+	}
+	select {
+	case <-writeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not close the reader connection")
+	}
+}
+
+func TestSocketHandler_CloseDoesNotCloseWriterInputChannel(t *testing.T) {
+	socketPath, err := randSocketPath()
+	assert.NoError(t, err)
+	dataChannel := make(chan []byte)
+	handler := NewSocketHandler(Server, Writer, dataChannel, nil, socketPath, 0, 0).(*SocketHandler)
+
+	assert.NoError(t, handler.Open(context.Background()))
+	close(dataChannel) // The caller owns and closes Writer input channels.
+	assert.NoError(t, handler.Close())
+}
+
+func TestSocketHandler_CloseStopsContextCallbackAndPreventsReopen(t *testing.T) {
+	socketPath, err := randSocketPath()
+	assert.Nil(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler := NewSocketHandler(Server, Writer, make(chan []byte), nil, socketPath, 0, 0).(*SocketHandler)
+
+	assert.NoError(t, handler.Open(ctx))
+	assert.NotNil(t, handler.stopContext)
+	assert.NoError(t, handler.Close())
+	assert.Nil(t, handler.stopContext)
+	assert.Error(t, handler.Open(ctx), "a closed handler cannot be reopened")
 }
 
 // TestSocketHandler_DataFlow tests the complete cycle of writing to and reading from the socket.

@@ -4,7 +4,6 @@ package urihandler
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -41,7 +40,10 @@ type FileHandler struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 	isOpen       bool
+	closed       bool
 	mu           sync.RWMutex // Use RWMutex to allow concurrent reads
+	outputMu     sync.RWMutex
+	stop         chan struct{}
 	status       FileStatus
 }
 
@@ -65,6 +67,7 @@ func NewFileHandler(
 		isFIFO:       isFIFO,
 		readTimeout:  readTimeout,
 		writeTimeout: writeTimeout,
+		stop:         make(chan struct{}),
 		status: FileStatus{
 			filePath:     filePath,
 			isFIFO:       isFIFO,
@@ -105,6 +108,10 @@ func (h *FileHandler) Open(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if h.closed || h.isOpen {
+		return errors.New("file handler is already open or closed")
+	}
+
 	var err error
 	if _, err = os.Stat(h.filePath); os.IsNotExist(err) {
 		if h.isFIFO {
@@ -136,12 +143,16 @@ func (h *FileHandler) Open(ctx context.Context) error {
 
 // readData handles the data reading operations from the file based on configured timeouts.
 func (h *FileHandler) readData(ctx context.Context) {
+	eofPoll := time.NewTicker(5 * time.Millisecond)
+	defer eofPoll.Stop()
 	for {
 		buffer := make([]byte, 4096) // Allocate a new buffer for each read operation
 
 		select {
 		case <-ctx.Done():
 			h.Close()
+			return
+		case <-h.stop:
 			return
 		default:
 			if h.readTimeout > 0 {
@@ -157,16 +168,34 @@ func (h *FileHandler) readData(ctx context.Context) {
 			n, err := h.file.Read(buffer)
 			if err != nil {
 				if err == io.EOF {
-					// EOF is not an error, just means we're done
-					fmt.Println("EOF")
-					h.Close()
-					return
+					if h.isFIFO {
+						// Preserve FIFO EOF semantics: EOF ends the reader.
+						h.Close()
+						return
+					}
+					// Regular files can grow after a reader reaches EOF. Keep polling
+					// so a concurrently running writer can provide subsequent data.
+					select {
+					case <-ctx.Done():
+						h.Close()
+						return
+					case <-h.stop:
+						return
+					case <-eofPoll.C:
+					}
+					continue
 				}
 				h.SendError(err)
 				return
 			}
 			if n > 0 {
-				h.dataChannel <- buffer[:n]
+				h.outputMu.RLock()
+				select {
+				case h.dataChannel <- buffer[:n]:
+				case <-ctx.Done():
+				case <-h.stop:
+				}
+				h.outputMu.RUnlock()
 			}
 
 		}
@@ -176,6 +205,8 @@ func (h *FileHandler) readData(ctx context.Context) {
 func (h *FileHandler) writeData(ctx context.Context) {
 	for {
 		select {
+		case <-h.stop:
+			return
 		case data, ok := <-h.dataChannel:
 			if !ok {
 				// Channel is closed, perform cleanup
@@ -217,6 +248,11 @@ func (h *FileHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	close(h.stop)
 	if h.file != nil {
 		err := h.file.Close()
 		if err != nil {
@@ -230,9 +266,12 @@ func (h *FileHandler) Close() error {
 				return err
 			}
 		}
-		close(h.dataChannel)
 	}
-
+	if h.role == Reader && h.dataChannel != nil {
+		h.outputMu.Lock()
+		close(h.dataChannel)
+		h.outputMu.Unlock()
+	}
 	h.isOpen = false
 
 	return nil

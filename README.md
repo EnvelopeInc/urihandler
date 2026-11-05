@@ -4,12 +4,12 @@ The urihandler package provides a unified interface for handling different types
 
 ## Installation
 
-To install the library, use `go get github.com/Channel-3-Eugene/urihandler`.
+To install the library, use `go get github.com/EnvelopeInc/urihandler`.
 
 To use the urihandler package, import it into your Go project:
 
 ```go
-import "github.com/Channel-3-Eugene/urihandler"
+import "github.com/EnvelopeInc/urihandler"
 ```
 
 ## Features
@@ -45,7 +45,7 @@ The FileHandler can be instantiated with parameters that define its role, the pa
 package main
 
 import (
-    "github.com/Channel-3-Eugene/urihandler"
+    "github.com/EnvelopeInc/urihandler"
     "time"
 )
 
@@ -97,7 +97,7 @@ The TCP Handler can be used to set up a client or server for TCP-based communica
 package main
 
 import (
-    "github.com/Channel-3-Eugene/urihandler"
+    "github.com/EnvelopeInc/urihandler"
     "log"
 )
 
@@ -139,7 +139,7 @@ The UDP Handler is used for sending and receiving datagrams over UDP, supporting
 package main
 
 import (
-    "github.com/Channel-3-Eugene/urihandler"
+    "github.com/EnvelopeInc/urihandler"
     "log"
 )
 
