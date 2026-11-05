@@ -39,7 +39,10 @@ type TCPHandler struct {
 	status TCPStatus // status represents the current status of the TCPHandler.
 }
 
-// NewTCPHandler creates a new instance of TCPHandler with the specified configuration.
+// NewTCPHandler creates a TCP handler. Server mode listens at address and
+// client mode dials it. Reader handlers send received byte chunks to
+// dataChannel; writer handlers consume byte slices from that channel. Positive
+// read and write durations configure connection deadlines.
 func NewTCPHandler(
 	mode Mode,
 	role Role,
@@ -78,7 +81,8 @@ func (h *TCPHandler) GetEventsChannel() chan error {
 	return h.events
 }
 
-// Open starts the TCPHandler instance based on its operational mode.
+// Open starts a TCP listener or dials a TCP server according to the mode. The
+// context is used by connection processing; use Close to close active sockets.
 func (h *TCPHandler) Open(ctx context.Context) error {
 	if h.mode == Client {
 		return h.connectClient(ctx)
@@ -258,7 +262,9 @@ func (h *TCPHandler) handleRead(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// Close closes the TCPHandler instance and all active connections.
+// Close closes the TCP listener, active connections, and data channel. The
+// channel is closed regardless of role; callers must not close it themselves.
+// Close is not guarded against repeated calls.
 func (h *TCPHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

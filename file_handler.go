@@ -1,4 +1,3 @@
-// Package urihandler provides a set of tools for file handling operations that can interact with regular files and FIFOs.
 package urihandler
 
 import (
@@ -47,7 +46,11 @@ type FileHandler struct {
 	status       FileStatus
 }
 
-// NewFileHandler creates a new FileHandler with specified configurations.
+// NewFileHandler creates a handler for a regular file or, when isFIFO is true,
+// a named pipe. Reader handlers send bytes on dataChannel; writer handlers
+// receive bytes from it. The readTimeout and writeTimeout options do not
+// reliably bound file I/O; their timer checks do not wait before the operation.
+// FIFO creation uses syscall.Mkfifo and is platform dependent.
 func NewFileHandler(
 	mode Mode,
 	role Role,
@@ -103,7 +106,10 @@ func (h *FileHandler) Status() Status {
 	return h.status
 }
 
-// Open initializes the file handler by opening or creating the file and starting the appropriate data processing goroutines.
+// Open opens or creates the configured endpoint and starts its read or write
+// loop. The loop observes ctx between operations, but cancellation may not
+// interrupt a blocking file read; call Close to release the file. Calling Open
+// on a closed or already-open handler returns an error.
 func (h *FileHandler) Open(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -141,7 +147,8 @@ func (h *FileHandler) Open(ctx context.Context) error {
 	return nil
 }
 
-// readData handles the data reading operations from the file based on configured timeouts.
+// readData reads from the file, polling regular-file EOF and observing context
+// cancellation between operations.
 func (h *FileHandler) readData(ctx context.Context) {
 	eofPoll := time.NewTicker(5 * time.Millisecond)
 	defer eofPoll.Stop()
@@ -243,7 +250,8 @@ func (h *FileHandler) SendError(err error) {
 	}
 }
 
-// Close terminates the file handler's operations and closes the file.
+// Close terminates the file handler and closes its file. For a reader, it also
+// closes dataChannel; callers should not close that channel themselves.
 func (h *FileHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

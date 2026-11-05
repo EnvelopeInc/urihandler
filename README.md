@@ -1,185 +1,94 @@
-# URI Handler Package
+# urihandler
 
-The urihandler package provides a unified interface for handling different types of URI-based data streams including TCP, UDP, and file operations. This package enables applications to interact seamlessly with various data sources and destinations, supporting a wide range of use cases from network communication to file management and web streaming.
+`github.com/EnvelopeInc/urihandler` provides channel-based byte-stream handlers for regular files, named pipes (FIFOs), Unix-domain stream sockets, TCP, and UDP. It is a low-level transport library; it does not construct handlers from URI endpoints automatically. `ParseURI` checks the supported scheme and some scheme-specific fields, but does not open or test the endpoint.
 
 ## Installation
 
-To install the library, use `go get github.com/EnvelopeInc/urihandler`.
-
-To use the urihandler package, import it into your Go project:
+```sh
+go get github.com/EnvelopeInc/urihandler
+```
 
 ```go
 import "github.com/EnvelopeInc/urihandler"
 ```
 
-## Features
+## Common API
 
-### Handlers provided 
+`URIHandler` exposes `Open(context.Context)`, `GetDataChannel`, `GetEventsChannel`, `Close`, and `Status`. The context is observed differently by each transport; it does not necessarily interrupt a blocking system call. Use `Close` to release the handler's underlying resources.
 
-- File Handler: Perform file operations, including reading from and writing to files, with support for named pipes (FIFOs).
-- IPC Handler: Send and receive data using Unix domain sockets.
-- UDP Handler: Handle UDP data transmission with support for both sending and receiving data.
-- TCP Handler: Manage TCP connections for sending and receiving data.
+Constructors take a mode (`Peer`, `Server`, or `Client`), a role (`Reader` or `Writer`), data and error channels, an address/path, and handler-specific options. See each constructor's signature below. A reader receives byte slices from the data channel; a writer consumes byte slices sent to that channel. Mode support is transport-specific: TCP and Unix sockets use `Server` or `Client`; file and UDP handlers use the role to choose reading or writing, and their mode is status metadata.
 
-### Broader features
+The caller supplies the channels. File and Unix-socket reader handlers close their data channel on `Close`; TCP handlers close it regardless of role, and TCP `Close` is not safe to call more than once. UDP does not close either supplied channel. Do not close a channel that a handler may still use. Error events are sent to the provided events channel when non-nil; use a receiver that can keep up, because sends can block.
 
-- Flexible Data Streaming: The handler is capable of continuous data reading and writing, making it suitable for streaming applications. Data is handled through channels, allowing for smooth integration with concurrent Go routines and operations.
-- Configurable Timeouts: Users can specify read and write timeouts, providing control over blocking operations. This feature is critical for ensuring responsiveness in systems where timely data processing is essential.
-- Non-Blocking Options: The handler can be configured to operate in a non-blocking mode, particularly useful when working with named pipes. This prevents the handler from being stuck in operations where no data is available or no recipients are ready to receive data.
-- Role-Based Functionality: The handler operates based on specified roles — either as a 'reader' or a 'writer', tailoring its behavior to fit the needs of the application, whether it's consuming or producing data.
-
-### File Handler
-
-The FileHandler within the urihandler package is designed to handle various file operations in a unified and efficient manner. It supports reading from and writing to different types of file-like endpoints, which makes it highly versatile for applications that require handling standard files, named pipes (FIFOs), and potentially other special file types.
-
-- Standard File Operations: The handler can open, read from, and write to plain files stored on disk. This is useful for applications that need to process or generate data stored in a file system.
-- Standard Streams: The handler will open, read from, and write to standard streams such as stdin, stdout, and numbered file descriptors beyond stderr.
-- Unix Domain Sockets: The URI handler can create, read from, write to, and destroy Unix domain sockets (also called Interprocess Communication sockets.)
-- Named Pipes (FIFOs): It offers support for named pipes, which allows for inter-process communication using file-like interfaces. This is particularly beneficial in scenarios where processes need to exchange data in real-time without the overhead of network communication.
-
-#### Usage
-
-The FileHandler can be instantiated with parameters that define its role, the path of the file or named pipe, and settings for timeouts and blocking behavior. Here's a simple example of how to set up and use the FileHandler:
+Example: a UDP reader that closes its socket when the caller's context ends:
 
 ```go
 package main
 
 import (
-    "github.com/EnvelopeInc/urihandler"
-    "time"
+	"context"
+	"fmt"
+
+	"github.com/EnvelopeInc/urihandler"
 )
 
-func main() {
-    dataChan := make(chan []byte)
+func serve(ctx context.Context) error {
+	data := make(chan []byte, 16)
+	events := make(chan error, 16)
+	h := urihandler.NewUDPHandler(urihandler.Peer, urihandler.Reader,
+		data, events, ":9000", 0, 0, nil, nil)
+	if err := h.Open(ctx); err != nil {
+		return err
+	}
+	defer h.Close()
 
-    // Create a FileHandler to read from a named pipe
-    fileHandler := urihandler.NewFileHandler("/tmp/myfifo", urihandler.Reader, true, dataChan, 0, 0)
-
-    if err := fileHandler.Open(); err != nil {
-        panic(err)
-    }
-
-    // Use a separate goroutine to handle incoming data
-    go func() {
-        for data := range dataChan {
-            process(data)
-        }
-    }()
-
-    // Close the handler when done
-    defer fileHandler.Close()
-}
-
-func process(data []byte) {
-    // Process data received from the file or named pipe
+	for {
+		select {
+		case chunk := <-data:
+			fmt.Println(string(chunk))
+		case err := <-events:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 ```
 
-#### Integration
+## Handlers
 
-The FileHandler is designed to be easily integrated into larger systems that require file-based data input/output, making it an essential tool for applications ranging from data processing pipelines to system utilities that need to interact with the file system or other processes via named pipes.
+- `NewFileHandler(mode, role, data, events, path, isFIFO, readTimeout, writeTimeout)` handles regular files and FIFOs. A regular-file reader polls at EOF so appended data can be observed. For FIFOs, an existing path is opened and unlinked by `Close`; if the path is missing, `Open` calls `Mkfifo` but does not open the created path as a file, so that creation path does not provide a working handler and may leave the FIFO behind. FIFO creation uses `syscall.Mkfifo` and is Unix-specific. An empty path does not implement stdin/stdout redirection.
+- `NewSocketHandler(mode, role, data, events, path, readDeadline, writeDeadline)` handles Unix-domain stream sockets. `Server` listens and `Client` dials. The implementation enforces a hard-coded 108-byte path-length check and uses Unix-specific socket operations; the target OS may impose a different limit. An unsupported mode currently makes `Open` return nil without opening the handler.
+- `NewTCPHandler(mode, role, data, events, address, readDeadline, writeDeadline)` uses `host:port` addresses. A server accepts connections and a client dials. A listener can serve multiple connections, with each connection handled concurrently. TCP is a byte stream, not a message-preserving protocol.
+- `NewUDPHandler(mode, role, data, events, address, readDeadline, writeDeadline, sources, destinations)` listens for datagrams as a reader and sends each input datagram to configured destinations as a writer. An empty source filter allows all senders. Invalid source entries are ignored; invalid destination entries are printed to standard output and omitted. Datagrams retain packet boundaries, but delivery is not guaranteed; this is not a TCP-like stream. The `mode` argument is reported in status but does not select the reader/writer behavior.
 
-### TCP Handler
+Positive network deadline values set read/write deadlines, but behavior differs by transport: TCP and Unix-socket read timeouts may be retried, while UDP reports a read timeout and retries. They are not connection-establishment timeouts. The file `readTimeout` and `writeTimeout` options do not reliably enforce the configured durations: their timer checks use a nonblocking default branch before I/O and do not bound the operation. Context cancellation is not sufficient to interrupt every blocked operation (notably TCP/UDP reads and FIFO reads); call `Close` to close the underlying connection or file. Error-channel sends can also block if no receiver is ready.
 
-#### Features
+## Implementation limitations to resolve before a stable release
 
-- Bidirectional Communication: The TCP Handler supports full-duplex communication, allowing data to be sent and received over the same connection.
-- Connection Management: It handles the setup, maintenance, and teardown of TCP connections, ensuring reliable and ordered data transmission.
-- Concurrency Support: The handler can manage multiple connections simultaneously, suitable for server applications that need to handle many clients.
-- Configurable Timeouts: Users can set connection timeouts, read, and write timeouts to handle network delays and ensure responsiveness.
-- Scalability: Built to efficiently handle high volumes of traffic and scalable across multiple cores, leveraging Go’s goroutines for concurrent connection handling.
+- File read/write timeouts are not enforced, and automatic creation of a missing FIFO does not open it for I/O; `Close` also unlinks an existing FIFO path.
+- TCP `Close` closes the data channel regardless of role and is not safe to call repeatedly. A TCP server's accept loop is not stopped by context cancellation alone; call `Close`.
+- UDP error-channel sends can block, and closing a UDP reader does not close its data channel.
+- `Status().IsOpen()` is not reliable for file, TCP, or Unix-socket handlers; it can report false while a handler or listener is open.
+- File and UDP `Mode` values are not validated or used to select behavior; unsupported SocketHandler modes silently return success without opening.
+- Unix-domain sockets and FIFO operations rely on Unix-specific system calls. The package currently does not build for Windows (`syscall.Mkfifo` is unavailable there), and the CI workflow tests Linux only.
 
-#### Usage
+## Validation
 
-The TCP Handler can be used to set up a client or server for TCP-based communication, handling connection establishment, data transmission, and connection closure cleanly within your application.
+Run tests and static analysis with:
 
-```go
-package main
-
-import (
-    "github.com/EnvelopeInc/urihandler"
-    "log"
-)
-
-func main() {
-    dataChan := make(chan []byte, 1024) // Buffer size as needed
-
-    // Setup a TCP server handler
-    tcpHandler := urihandler.NewTCPHandler("localhost:9999", urihandler.Server, dataChan)
-    if err := tcpHandler.Open(); err != nil {
-        log.Fatal(err)
-    }
-
-    // Example of handling incoming data
-    go func() {
-        for data := range dataChan {
-            log.Println("Received data:", string(data))
-        }
-    }()
-
-    // Clean up on exit
-    defer tcpHandler.Close()
-}
+```sh
+go test -race ./...
+go vet ./...
 ```
 
-### UDP Handler
+See [CI](.github/workflows/ci.yml) and [RELEASING.md](RELEASING.md).
 
-#### Features
+## License
 
-- Non-connection-based Communication: Unlike TCP, UDP does not establish a connection, which means it can send messages with lower initial latency. However, for ongoing transmission, TCP can achieve similar or even lower latency due to network optimizations such as large send offload and driver/hardware segmentation.
-- Broadcast and Multicast: Supports broadcasting messages to multiple recipients and multicasting to a selected group of listeners.
-- Lightweight Protocol: Ideal for applications that require fast, efficient communication, such as real-time services.
-- Configurable Buffer Sizes: Allows adjustment of read and write buffer sizes to optimize for throughput or memory usage.
+MIT licensed; see [LICENSE](LICENSE).
 
-#### Usage
+## Project TODO
 
-The UDP Handler is used for sending and receiving datagrams over UDP, supporting both unicast and multicast transmissions.
-
-```go
-package main
-
-import (
-    "github.com/EnvelopeInc/urihandler"
-    "log"
-)
-
-func main() {
-    dataChan := make(chan []byte, 1024) // Buffer size as needed
-
-    // Setup a UDP endpoint
-    udpHandler := urihandler.NewUDPHandler("localhost:9998", urihandler.Reader, dataChan)
-    if err := udpHandler.Open(); err != nil {
-        log.Fatal(err)
-    }
-
-    // Example of handling incoming data
-    go func() {
-        for data := range dataChan {
-            log.Println("Received data:", string(data))
-        }
-    }()
-
-    // Clean up on exit
-    defer udpHandler.Close()
-}
-```
-
-## Tests
-
-A comprehensive test suite is provided, which may also be used as a reference for usage.
-
-To run the test suite:
-
-```bash
-cd urihandler
-go test . --race
-```
-
-### License
-
-This project is licensed under the BSD 3 clause license.
-
-## TODO
-
-[ ] Remove tribd/channels reliance
-[ ] Configurable PCR to PTS/DTS gap control
+- [ ] Remove tribd/channels reliance.
+- [ ] Configurable PCR to PTS/DTS gap control.

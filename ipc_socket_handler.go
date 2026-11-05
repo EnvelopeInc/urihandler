@@ -57,7 +57,10 @@ var bufferPool = sync.Pool{
 	},
 }
 
-// NewSocketHandler initializes a new SocketHandler with the specified settings.
+// NewSocketHandler creates a Unix-domain stream socket handler. Server mode
+// listens at address and client mode dials it. Positive read/write deadlines
+// configure per-connection network deadlines; supported path lengths vary by
+// platform and this implementation rejects paths longer than 108 bytes.
 func NewSocketHandler(
 	mode Mode,
 	role Role,
@@ -128,7 +131,8 @@ func validateSocketPath(address string) error {
 	return nil
 }
 
-// Open starts the SocketHandler, setting up a Unix socket connection for sending or receiving data.
+// Open starts the Unix-domain socket listener or client connection. The context
+// controls connection processing; Close also terminates the handler.
 func (h *SocketHandler) Open(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -344,7 +348,8 @@ func (h *SocketHandler) handleRead(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// Close terminates the handler's operations and closes the Unix socket connection.
+// Close terminates the handler and closes its listener and connections. For a
+// reader, it also closes the supplied data channel; callers should not close it.
 func (h *SocketHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

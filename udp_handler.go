@@ -1,4 +1,3 @@
-// Package urihandler provides utilities for handling different types of socket communications.
 package urihandler
 
 import (
@@ -44,7 +43,11 @@ type UDPHandler struct {
 	status         UDPStatus
 }
 
-// NewUDPHandler initializes a new UDPHandler with specified settings.
+// NewUDPHandler creates a UDP handler. A reader listens at address and emits
+// datagrams from configured sources (an empty source list allows all sources).
+// A writer sends each input byte slice as a datagram to configured destinations.
+// Invalid sources are ignored; invalid destinations are printed to standard
+// output and omitted. Positive read/write durations configure network deadlines.
 func NewUDPHandler(
 	mode Mode,
 	role Role,
@@ -55,7 +58,7 @@ func NewUDPHandler(
 	writeDeadline time.Duration,
 	sources,
 	destinations []string,
-) URIHandler { // Changed return type to URIHandler
+) URIHandler {
 	handler := &UDPHandler{
 		mode:           mode,
 		role:           role,
@@ -113,7 +116,7 @@ var udpBufferPool = sync.Pool{
 }
 
 // Status returns the current status of the UDPHandler.
-func (h *UDPHandler) Status() Status { // Changed return type to Status interface
+func (h *UDPHandler) Status() Status {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -175,7 +178,8 @@ func (h *UDPHandler) RemoveDestination(addr string) error {
 	return nil
 }
 
-// Close terminates the handler's operations and closes the UDP connection.
+// Close closes the UDP read connection, if any. It does not close the supplied
+// data or events channels.
 func (h *UDPHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -193,7 +197,9 @@ func (h *UDPHandler) SendError(err error) {
 	}
 }
 
-// Open starts the UDPHandler, setting up a UDP connection for sending or receiving data.
+// Open starts receiving on a UDP socket for Reader role, or starts consuming
+// dataChannel for Writer role. The loops observe ctx, but cancellation alone
+// may not interrupt a blocked socket read; call Close to close the socket.
 func (h *UDPHandler) Open(ctx context.Context) error {
 	if h.role == Reader {
 		udpAddr, err := net.ResolveUDPAddr("udp", h.address)

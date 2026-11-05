@@ -1,3 +1,5 @@
+// Package urihandler provides channel-based handlers for regular files, FIFOs,
+// Unix-domain sockets, TCP, and UDP, plus URI parsing utilities.
 package urihandler
 
 import (
@@ -37,6 +39,10 @@ const (
 
 var Schemes = []Scheme{Default, File, Pipe, Unix, TCP, UDP}
 
+// URIHandler is the common lifecycle and channel interface implemented by each
+// transport handler. The caller supplies the channels. Channel-close behavior
+// differs by handler; consult the concrete handler documentation before closing
+// a supplied channel.
 type URIHandler interface {
 	Open(context.Context) error
 	GetDataChannel() chan []byte
@@ -66,6 +72,8 @@ func (u *URI) String() string {
 	return u.string
 }
 
+// ParseURI parses a URI and checks its supported scheme and some scheme-specific
+// fields. It does not create a handler or open or test the endpoint.
 func ParseURI(uri string) (*URI, error) {
 	parsedURL, err := url.Parse(uri)
 	if err != nil {
